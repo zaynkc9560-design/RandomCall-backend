@@ -1,4 +1,4 @@
-// Latest deployment trigger{
+{
   "name": "tiny-art-ba65randomcall-backend",
   "main": "worker.js",
   "compatibility_date": "2026-12-05",
