@@ -18,7 +18,10 @@ export default {
       return json({ status: "RandomCall Backend is running" });
     }
 
-    if (url.pathname !== "/match" || request.method !== "POST") {
+    if (
+      !["/match", "/live/create", "/live/join"].includes(url.pathname) ||
+      request.method !== "POST"
+    ) {
       return json({ error: "Not found" }, 404);
     }
 
@@ -33,21 +36,67 @@ export default {
 
       const body = await request.json();
 
-      if (!["join", "status", "leave"].includes(body.action)) {
-        return json({ error: "Invalid action" }, 400);
-      }
-
       const id = env.ROOMS.idFromName("global-matchmaker");
       const room = env.ROOMS.get(id);
 
-      return room.fetch("https://internal/match", {
+      if (url.pathname === "/match") {
+        if (!["join", "status", "leave"].includes(body.action)) {
+          return json({ error: "Invalid action" }, 400);
+        }
+
+        return room.fetch("https://internal/match", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-User-ID": uid
+          },
+          body: JSON.stringify(body)
+        });
+      }
+
+      const action =
+        url.pathname === "/live/create" ? "live_create" : "live_join";
+
+      const liveResponse = await room.fetch("https://internal/live", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-User-ID": uid
         },
-        body: JSON.stringify(body)
+        body: JSON.stringify({
+          action,
+          roomName: body.roomName
+        })
       });
+
+      const liveData = await liveResponse.json();
+
+      if (!liveResponse.ok) {
+        return json(liveData, liveResponse.status);
+      }
+
+      if (
+        !env.LIVEKIT_API_KEY ||
+        !env.LIVEKIT_API_SECRET ||
+        !env.LIVEKIT_URL
+      ) {
+        return json({ error: "LiveKit settings missing" }, 500);
+      }
+
+      const accessToken = await createLiveKitToken(
+        env,
+        uid,
+        liveData.roomName,
+        liveData.role
+      );
+
+      return json({
+        token: accessToken,
+        serverUrl: env.LIVEKIT_URL,
+        roomName: liveData.roomName,
+        role: liveData.role
+      });
+
     } catch (error) {
       return json({ error: "Request failed" }, 400);
     }
@@ -118,6 +167,69 @@ async function verifyFirebaseToken(token) {
   }
 }
 
+async function createLiveKitToken(env, uid, roomName, role) {
+  const now = Math.floor(Date.now() / 1000);
+
+  const header = {
+    alg: "HS256",
+    typ: "JWT"
+  };
+
+  const payload = {
+    iss: env.LIVEKIT_API_KEY,
+    sub: uid,
+    name: "RandomCall User",
+    iat: now,
+    nbf: now - 5,
+    exp: now + 3600,
+    video: {
+      roomJoin: true,
+      room: roomName,
+      canPublish: role === "host",
+      canSubscribe: true,
+      canPublishData: role === "host"
+    }
+  };
+
+  const unsigned =
+    base64UrlEncode(JSON.stringify(header)) +
+    "." +
+    base64UrlEncode(JSON.stringify(payload));
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(env.LIVEKIT_API_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(unsigned)
+  );
+
+  return unsigned + "." + base64UrlBytes(new Uint8Array(signature));
+}
+
+function base64UrlEncode(value) {
+  const bytes = new TextEncoder().encode(value);
+  return base64UrlBytes(bytes);
+}
+
+function base64UrlBytes(bytes) {
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
 export class RandomCallRoom {
   constructor(ctx, env) {
     this.ctx = ctx;
@@ -130,6 +242,51 @@ export class RandomCallRoom {
 
     const body = await request.json();
     const now = Date.now();
+
+    if (new URL(request.url).pathname === "/live") {
+      let result;
+
+      if (body.action === "live_create") {
+        const roomName = "rc-live-" + crypto.randomUUID();
+
+        await this.ctx.storage.put(`live:${roomName}`, {
+          hostUid: uid,
+          expiresAt: now + 4 * 60 * 60 * 1000
+        });
+
+        result = {
+          roomName,
+          role: "host"
+        };
+
+        return json(result);
+      }
+
+      if (body.action === "live_join") {
+        const roomName = body.roomName;
+
+        if (
+          typeof roomName !== "string" ||
+          !/^rc-live-[a-zA-Z0-9-]{10,80}$/.test(roomName)
+        ) {
+          return json({ error: "Invalid room name" }, 400);
+        }
+
+        const live = await this.ctx.storage.get(`live:${roomName}`);
+
+        if (!live || live.expiresAt <= now) {
+          return json({ error: "Live room not found or expired" }, 404);
+        }
+
+        return json({
+          roomName,
+          role: live.hostUid === uid ? "host" : "viewer"
+        });
+      }
+
+      return json({ error: "Invalid live action" }, 400);
+    }
+
     let result = { status: "waiting", matched: false };
 
     await this.ctx.storage.transaction(async txn => {
@@ -163,6 +320,11 @@ export class RandomCallRoom {
         }
 
         result = { status: "left_queue" };
+        return;
+      }
+
+      if (body.action !== "join") {
+        result = { error: "Invalid action" };
         return;
       }
 
