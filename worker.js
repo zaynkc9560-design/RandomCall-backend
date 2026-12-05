@@ -29,11 +29,11 @@ export default {
       if (!token) return json({ error: "Login required" }, 401);
 
       const uid = await verifyFirebaseToken(token);
-
       if (!uid) return json({ error: "Invalid login token" }, 401);
 
       const body = await request.json();
-      if (!["join", "leave"].includes(body.action)) {
+
+      if (!["join", "status", "leave"].includes(body.action)) {
         return json({ error: "Invalid action" }, 400);
       }
 
@@ -42,7 +42,10 @@ export default {
 
       return room.fetch("https://internal/match", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-User-ID": uid },
+        headers: {
+          "Content-Type": "application/json",
+          "X-User-ID": uid
+        },
         body: JSON.stringify(body)
       });
     } catch (error) {
@@ -52,64 +55,67 @@ export default {
 };
 
 async function verifyFirebaseToken(token) {
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
 
-  const decode = (value) => {
-    const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
-    return JSON.parse(atob(normalized));
-  };
+    const decode = value => {
+      const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+      return JSON.parse(atob(normalized));
+    };
 
-  const header = decode(parts[0]);
-  const claims = decode(parts[1]);
+    const header = decode(parts[0]);
+    const claims = decode(parts[1]);
+    const now = Math.floor(Date.now() / 1000);
 
-  if (header.alg !== "RS256" || !header.kid) return null;
+    if (
+      header.alg !== "RS256" ||
+      !header.kid ||
+      claims.aud !== PROJECT_ID ||
+      claims.iss !== `https://securetoken.google.com/${PROJECT_ID}` ||
+      !claims.sub ||
+      claims.sub.length > 128 ||
+      claims.exp <= now ||
+      claims.iat > now ||
+      claims.auth_time > now
+    ) return null;
 
-  const now = Math.floor(Date.now() / 1000);
+    if (!cachedKeys || Date.now() > keysExpiry) {
+      const response = await fetch(KEY_URL);
+      if (!response.ok) return null;
+      cachedKeys = await response.json();
+      keysExpiry = Date.now() + 3600000;
+    }
 
-  if (
-    claims.aud !== PROJECT_ID ||
-    claims.iss !== `https://securetoken.google.com/${PROJECT_ID}` ||
-    !claims.sub ||
-    claims.sub.length > 128 ||
-    claims.exp <= now ||
-    claims.iat > now ||
-    claims.auth_time > now
-  ) return null;
+    const jwk = cachedKeys.keys.find(key => key.kid === header.kid);
+    if (!jwk) return null;
 
-  if (!cachedKeys || Date.now() > keysExpiry) {
-    const response = await fetch(KEY_URL);
-    if (!response.ok) return null;
-    cachedKeys = await response.json();
-    keysExpiry = Date.now() + 3600000;
+    const publicKey = await crypto.subtle.importKey(
+      "jwk",
+      jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+
+    const data = new TextEncoder().encode(parts[0] + "." + parts[1]);
+    const signaturePart = parts[2].replace(/-/g, "+").replace(/_/g, "/");
+    const signature = Uint8Array.from(
+      atob(signaturePart),
+      char => char.charCodeAt(0)
+    );
+
+    const valid = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      publicKey,
+      signature,
+      data
+    );
+
+    return valid ? claims.sub : null;
+  } catch {
+    return null;
   }
-
-  const jwk = cachedKeys.keys.find(key => key.kid === header.kid);
-  if (!jwk) return null;
-
-  const publicKey = await crypto.subtle.importKey(
-    "jwk",
-    jwk,
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["verify"]
-  );
-
-  const data = new TextEncoder().encode(parts[0] + "." + parts[1]);
-  const signatureString = parts[2].replace(/-/g, "+").replace(/_/g, "/");
-  const signature = Uint8Array.from(
-    atob(signatureString),
-    char => char.charCodeAt(0)
-  );
-
-  const valid = await crypto.subtle.verify(
-    "RSASSA-PKCS1-v1_5",
-    publicKey,
-    signature,
-    data
-  );
-
-  return valid ? claims.sub : null;
 }
 
 export class RandomCallRoom {
@@ -124,21 +130,51 @@ export class RandomCallRoom {
 
     const body = await request.json();
     const now = Date.now();
-
-    if (body.action === "leave") {
-      await this.ctx.storage.transaction(async txn => {
-        let queue = await txn.get("queue") || [];
-        queue = queue.filter(item => item.uid !== uid);
-        await txn.put("queue", queue);
-      });
-
-      return json({ status: "left_queue" });
-    }
-
-    let result;
+    let result = { status: "waiting", matched: false };
 
     await this.ctx.storage.transaction(async txn => {
       let queue = await txn.get("queue") || [];
+      const ownMatch = await txn.get(`match:${uid}`);
+
+      if (body.action === "status") {
+        if (ownMatch && ownMatch.expiresAt > now) {
+          result = {
+            status: "matched",
+            matched: true,
+            roomId: ownMatch.roomId,
+            peerUid: ownMatch.peerUid
+          };
+        } else {
+          result = { status: "waiting", matched: false };
+        }
+        return;
+      }
+
+      if (body.action === "leave") {
+        queue = queue.filter(item => item.uid !== uid);
+        await txn.put("queue", queue);
+
+        if (ownMatch) {
+          const peerMatch = await txn.get(`match:${ownMatch.peerUid}`);
+          if (peerMatch && peerMatch.roomId === ownMatch.roomId) {
+            await txn.delete(`match:${ownMatch.peerUid}`);
+          }
+          await txn.delete(`match:${uid}`);
+        }
+
+        result = { status: "left_queue" };
+        return;
+      }
+
+      if (ownMatch && ownMatch.expiresAt > now) {
+        result = {
+          status: "matched",
+          matched: true,
+          roomId: ownMatch.roomId,
+          peerUid: ownMatch.peerUid
+        };
+        return;
+      }
 
       queue = queue.filter(item =>
         item.uid !== uid && now - item.time < 30000
@@ -148,10 +184,18 @@ export class RandomCallRoom {
 
       if (partner) {
         const roomId = crypto.randomUUID();
+        const expiresAt = now + 300000;
 
-        await txn.put(`room:${roomId}`, {
-          users: [uid, partner.uid],
-          createdAt: now
+        await txn.put(`match:${uid}`, {
+          roomId,
+          peerUid: partner.uid,
+          expiresAt
+        });
+
+        await txn.put(`match:${partner.uid}`, {
+          roomId,
+          peerUid: uid,
+          expiresAt
         });
 
         result = {
@@ -162,10 +206,7 @@ export class RandomCallRoom {
         };
       } else {
         queue.push({ uid, time: now });
-        result = {
-          status: "waiting",
-          matched: false
-        };
+        result = { status: "waiting", matched: false };
       }
 
       await txn.put("queue", queue);
