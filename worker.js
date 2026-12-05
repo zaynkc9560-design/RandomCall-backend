@@ -18,10 +18,15 @@ export default {
       return json({ status: "RandomCall Backend is running" });
     }
 
-    if (
-      !["/match", "/live/create", "/live/join"].includes(url.pathname) ||
-      request.method !== "POST"
-    ) {
+    const allowedPaths = [
+      "/match",
+      "/live/create",
+      "/live/join",
+      "/block",
+      "/report"
+    ];
+
+    if (!allowedPaths.includes(url.pathname) || request.method !== "POST") {
       return json({ error: "Not found" }, 404);
     }
 
@@ -51,6 +56,35 @@ export default {
             "X-User-ID": uid
           },
           body: JSON.stringify(body)
+        });
+      }
+
+      if (url.pathname === "/block") {
+        return room.fetch("https://internal/safety", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-User-ID": uid
+          },
+          body: JSON.stringify({
+            action: "block",
+            peerUid: body.peerUid
+          })
+        });
+      }
+
+      if (url.pathname === "/report") {
+        return room.fetch("https://internal/safety", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-User-ID": uid
+          },
+          body: JSON.stringify({
+            action: "report",
+            peerUid: body.peerUid,
+            reason: body.reason
+          })
         });
       }
 
@@ -242,10 +276,88 @@ export class RandomCallRoom {
 
     const body = await request.json();
     const now = Date.now();
+    const path = new URL(request.url).pathname;
 
-    if (new URL(request.url).pathname === "/live") {
-      let result;
+    // BLOCK AND REPORT
+    if (path === "/safety") {
+      if (body.action === "block") {
+        const peerUid = body.peerUid;
 
+        if (
+          typeof peerUid !== "string" ||
+          !peerUid ||
+          peerUid === uid ||
+          peerUid.length > 128
+        ) {
+          return json({ error: "Invalid user" }, 400);
+        }
+
+        await this.ctx.storage.transaction(async txn => {
+          const blocked = await txn.get(`blocked:${uid}`) || [];
+
+          if (!blocked.includes(peerUid)) {
+            blocked.push(peerUid);
+          }
+
+          await txn.put(`blocked:${uid}`, blocked);
+
+          let queue = await txn.get("queue") || [];
+          queue = queue.filter(item => item.uid !== uid);
+          await txn.put("queue", queue);
+
+          const ownMatch = await txn.get(`match:${uid}`);
+
+          if (ownMatch) {
+            const peerMatch = await txn.get(`match:${peerUid}`);
+
+            if (peerMatch && peerMatch.roomId === ownMatch.roomId) {
+              await txn.delete(`match:${peerUid}`);
+            }
+
+            await txn.delete(`match:${uid}`);
+          }
+        });
+
+        return json({ status: "blocked" });
+      }
+
+      if (body.action === "report") {
+        const peerUid = body.peerUid;
+        const reason =
+          typeof body.reason === "string"
+            ? body.reason.trim().slice(0, 500)
+            : "";
+
+        if (
+          typeof peerUid !== "string" ||
+          !peerUid ||
+          peerUid === uid ||
+          peerUid.length > 128
+        ) {
+          return json({ error: "Invalid user" }, 400);
+        }
+
+        if (!reason) {
+          return json({ error: "Report reason required" }, 400);
+        }
+
+        const reportId = `report:${now}:${crypto.randomUUID()}`;
+
+        await this.ctx.storage.put(reportId, {
+          reporterUid: uid,
+          reportedUid: peerUid,
+          reason,
+          createdAt: now
+        });
+
+        return json({ status: "reported" });
+      }
+
+      return json({ error: "Invalid safety action" }, 400);
+    }
+
+    // LIVEKIT ROOMS
+    if (path === "/live") {
       if (body.action === "live_create") {
         const roomName = "rc-live-" + crypto.randomUUID();
 
@@ -254,12 +366,10 @@ export class RandomCallRoom {
           expiresAt: now + 4 * 60 * 60 * 1000
         });
 
-        result = {
+        return json({
           roomName,
           role: "host"
-        };
-
-        return json(result);
+        });
       }
 
       if (body.action === "live_join") {
@@ -287,6 +397,7 @@ export class RandomCallRoom {
       return json({ error: "Invalid live action" }, 400);
     }
 
+    // RANDOM MATCHING
     let result = { status: "waiting", matched: false };
 
     await this.ctx.storage.transaction(async txn => {
@@ -313,9 +424,11 @@ export class RandomCallRoom {
 
         if (ownMatch) {
           const peerMatch = await txn.get(`match:${ownMatch.peerUid}`);
+
           if (peerMatch && peerMatch.roomId === ownMatch.roomId) {
             await txn.delete(`match:${ownMatch.peerUid}`);
           }
+
           await txn.delete(`match:${uid}`);
         }
 
@@ -342,9 +455,30 @@ export class RandomCallRoom {
         item.uid !== uid && now - item.time < 30000
       );
 
-      const partner = queue.shift();
+      const myBlocked = await txn.get(`blocked:${uid}`) || [];
 
-      if (partner) {
+      // Find the first available person who has not blocked
+      // this user and whom this user has not blocked.
+      let partnerIndex = -1;
+
+      for (let i = 0; i < queue.length; i++) {
+        const candidate = queue[i];
+
+        const candidateBlocked =
+          await txn.get(`blocked:${candidate.uid}`) || [];
+
+        if (
+          !myBlocked.includes(candidate.uid) &&
+          !candidateBlocked.includes(uid)
+        ) {
+          partnerIndex = i;
+          break;
+        }
+      }
+
+      if (partnerIndex !== -1) {
+        const partner = queue.splice(partnerIndex, 1)[0];
+
         const roomId = crypto.randomUUID();
         const expiresAt = now + 300000;
 
@@ -367,7 +501,12 @@ export class RandomCallRoom {
           peerUid: partner.uid
         };
       } else {
-        queue.push({ uid, time: now });
+        const alreadyQueued = queue.some(item => item.uid === uid);
+
+        if (!alreadyQueued) {
+          queue.push({ uid, time: now });
+        }
+
         result = { status: "waiting", matched: false };
       }
 
